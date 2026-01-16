@@ -1,4 +1,4 @@
-// ratelimit_8888_uid_metrics.bpf.c
+// ratelimit_uid_dynamic_port.bpf.c
 #include <linux/bpf.h>
 #include <linux/in.h>
 #include <linux/ip.h>
@@ -6,19 +6,46 @@
 #include <linux/udp.h>
 #include <bpf/bpf_helpers.h>
 
-#define TARGET_PORT 8888
-#define RATE_LIMIT_BYTES (100 * 1024) // 100 KB per second per UID
+#define RATE_LIMIT_BYTES (100 * 1024) // 100 KB/s per UID
 #define NSEC_PER_SEC 1000000000ULL
 #define LOCAL_UID_MAX 1000
+
+/* =========================
+ * Config
+ * ========================= */
+
+struct config {
+    __u16 target_port;
+    __u16 pad; // struct field present only for struct alignment, not used otherwise
+    __u32 rate_limit_bytes;
+    __u32 local_uid_max;
+};
+
+struct {
+    __uint(type, BPF_MAP_TYPE_ARRAY);
+    __uint(max_entries, 1);
+    __type(key, __u32);
+    __type(value, struct config);
+} config_map SEC(".maps");
+
+static __always_inline __u16 get_target_port(void)
+{
+    __u32 key = 0;
+    struct config *cfg = bpf_map_lookup_elem(&config_map, &key);
+    if (!cfg)
+        return 0;
+    return cfg->target_port;
+}
+
+/* =========================
+ * Rate limit state
+ * ========================= */
 
 struct ratelimit_state {
     __u64 window_start_ns;
     __u64 bytes;
 };
 
-/* =========================
- * Rate limit state map
- * ========================= */
 struct {
     __uint(type, BPF_MAP_TYPE_HASH);
     __uint(max_entries, 16384);
@@ -27,30 +54,27 @@ struct {
 } ratelimit_map SEC(".maps");
 
 /* =========================
- * Metrics maps (Prometheus)
+ * Metrics maps
  * ========================= */
 
-/* Total bytes seen per UID */
 struct {
     __uint(type, BPF_MAP_TYPE_HASH);
     __uint(max_entries, 16384);
-    __type(key, __u32);   // UID
+    __type(key, __u32);
     __type(value, __u64);
 } total_bytes_map SEC(".maps");
 
-/* Total bytes dropped due to rate limiting per UID */
 struct {
     __uint(type, BPF_MAP_TYPE_HASH);
     __uint(max_entries, 16384);
-    __type(key, __u32);   // UID
+    __type(key, __u32);
     __type(value, __u64);
 } dropped_bytes_map SEC(".maps");
 
-/* Total bytes allowed (not dropped) per UID */
 struct {
     __uint(type, BPF_MAP_TYPE_HASH);
     __uint(max_entries, 16384);
-    __type(key, __u32);   // UID
+    __type(key, __u32);
     __type(value, __u64);
 } allowed_bytes_map SEC(".maps");
 
@@ -58,17 +82,15 @@ struct {
  * Helpers
  * ========================= */
 
-static __always_inline void inc_counter(void *map, __u32 uid, __u64 value)
+static __always_inline void inc_counter(void *map, __u32 uid, __u64 val)
 {
-    __u64 *counter = bpf_map_lookup_elem(map, &uid);
-    if (counter) {
-        __sync_fetch_and_add(counter, value);
-    } else {
-        bpf_map_update_elem(map, &uid, &value, BPF_ANY);
-    }
+    __u64 *v = bpf_map_lookup_elem(map, &uid);
+    if (v)
+        __sync_fetch_and_add(v, val);
+    else
+        bpf_map_update_elem(map, &uid, &val, BPF_ANY);
 }
 
-// Returns 0 if limit has been reached, otherwise 1 is returned to allow
 static __always_inline int check_rate_limit(__u32 uid, __u32 pkt_len)
 {
     struct ratelimit_state *state;
@@ -90,16 +112,15 @@ static __always_inline int check_rate_limit(__u32 uid, __u32 pkt_len)
         return 1;
     }
 
-    if (state->bytes + pkt_len > RATE_LIMIT_BYTES) {
+    if (state->bytes + pkt_len > RATE_LIMIT_BYTES)
         return 0;
-    }
 
     state->bytes += pkt_len;
     return 1;
 }
 
 /* =========================
- * Egress hook
+ * Egress program
  * ========================= */
 
 SEC("cgroup_skb/egress")
@@ -112,7 +133,7 @@ int ratelimit_egress(struct __sk_buff *skb)
     if ((void *)(ip + 1) > data_end)
         return 1;
 
-    // Only localhost traffic (127.0.0.1)
+    // Only localhost traffic
     if (ip->daddr != htonl(0x7f000001))
         return 1;
 
@@ -132,31 +153,24 @@ int ratelimit_egress(struct __sk_buff *skb)
         return 1;
     }
 
-    if (dport != TARGET_PORT)
+    __u16 target_port = get_target_port();
+    if (target_port == 0 || dport != target_port)
         return 1;
 
     __u32 uid = (__u32)bpf_get_current_uid_gid();
 
-    // Skip rate limiting for local/system UIDs
     if (uid < LOCAL_UID_MAX)
         return 1;
 
-    /* =========================
-     * Metrics accounting
-     * ========================= */
-
     __u64 pkt_len = skb->len;
 
-    // Total bytes seen
     inc_counter(&total_bytes_map, uid, pkt_len);
 
     if (!check_rate_limit(uid, pkt_len)) {
-        // Dropped bytes
         inc_counter(&dropped_bytes_map, uid, pkt_len);
         return 0;
     }
 
-    // Allowed bytes
     inc_counter(&allowed_bytes_map, uid, pkt_len);
     return 1;
 }
